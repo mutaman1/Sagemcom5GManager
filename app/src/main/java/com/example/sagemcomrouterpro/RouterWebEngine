@@ -1,0 +1,254 @@
+package com.example.sagemcomrouterpro
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import org.json.JSONArray
+import org.json.JSONObject
+
+class RouterWebEngine(
+    context: Context,
+    private val onSignalUpdated: (SignalData) -> Unit,
+    private val onDevicesUpdated: (String) -> Unit,
+    private val onSmsUpdated: (String) -> Unit,
+    private val onStatusMessage: (String) -> Unit
+) {
+    data class SignalData(
+        val rssi: String = "-",
+        val rsrp: String = "-",
+        val rsrq: String = "-",
+        val sinr: String = "-",
+        val pci: String = "-",
+        val gci: String = "-",
+        val earfcn: String = "-",
+        val bandwidth: String = "-",
+        val provider: String = "-"
+    )
+
+    private val handler = Handler(Looper.getMainLooper())
+    private var isLoggedIn = false
+    private var isPolling = false
+
+    @SuppressLint("SetJavaScriptEnabled")
+    val webView: WebView = WebView(context).apply {
+        settings.javaScriptEnabled = true
+        settings.domStorageEnabled = true
+        settings.databaseEnabled = true
+
+        webViewClient = object : WebViewClient() {
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                if (!isLoggedIn) {
+                    onStatusMessage("جاهز لتسجيل الدخول...")
+                }
+            }
+        }
+    }
+
+    fun login(ip: String, username: String, password: String) {
+        webView.loadUrl("http://$ip/#/")
+        handler.postDelayed({
+            val jsLogin = """
+                (function() {
+                    var inputs = document.querySelectorAll('input');
+                    var userField = null, passField = null;
+                    for (var i = 0; i < inputs.length; i++) {
+                        if (inputs[i].type === 'text') userField = inputs[i];
+                        if (inputs[i].type === 'password') passField = inputs[i];
+                    }
+                    if (userField && passField) {
+                        userField.value = '$username';
+                        userField.dispatchEvent(new Event('input', { bubbles: true }));
+                        passField.value = '$password';
+                        passField.dispatchEvent(new Event('input', { bubbles: true }));
+                        var btn = document.querySelector('button[type="submit"], button.btn-primary, input[type="submit"]');
+                        if (btn) btn.click();
+                        return 'OK';
+                    }
+                    return 'LOGGED';
+                })();
+            """.trimIndent()
+
+            webView.evaluateJavascript(jsLogin) {
+                isLoggedIn = true
+                onStatusMessage("تم الدخول، جاري سحب البيانات...")
+                handler.postDelayed({
+                    scrapeDevices()
+                    handler.postDelayed({ navigateToSignal(ip) }, 1500)
+                }, 2500)
+            }
+        }, 2000)
+    }
+
+    fun fetchDevices(ip: String) {
+        isPolling = false
+        webView.loadUrl("http://$ip/#/")
+        handler.postDelayed({ scrapeDevices() }, 2000)
+    }
+
+    private fun scrapeDevices() {
+        val jsDevices = """
+            (function() {
+                var list = [];
+                var lines = document.body.innerText.split('\n').map(l => l.trim()).filter(l => l.length > 0);
+                for (var i = 0; i < lines.length; i++) {
+                    if (lines[i].startsWith('MAC:')) {
+                        var name = (i > 0) ? lines[i - 1] : 'جهاز غير معروف';
+                        var mac = lines[i].replace('MAC:', '').trim();
+                        var ip = (i + 1 < lines.length && lines[i + 1].startsWith('IP:')) ? lines[i + 1].replace('IP:', '').trim() : '-';
+                        list.push((list.length + 1) + '. ' + name + '\n   IP: ' + ip + ' | MAC: ' + mac);
+                    }
+                }
+                return list.length > 0 ? list.join('\n\n') : 'لم يتم العثور على أجهزة متصلة.';
+            })();
+        """.trimIndent()
+
+        webView.evaluateJavascript(jsDevices) { res ->
+            val clean = res.removeSurrounding("\"").replace("\\n", "\n")
+            onDevicesUpdated(clean)
+            onStatusMessage("تم تحديث قائمة الأجهزة")
+        }
+    }
+
+    fun navigateToSignal(ip: String) {
+        webView.loadUrl("http://$ip/#/internetConnectivity/mobileConfiguration")
+        val jsClick = """
+            (function() {
+                var els = document.querySelectorAll('*');
+                for (var i = 0; i < els.length; i++) {
+                    if (els[i].innerText && els[i].innerText.trim() === 'Mobile Configuration') {
+                        els[i].click();
+                        break;
+                    }
+                }
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(jsClick, null)
+        startPolling()
+    }
+
+    private fun startPolling() {
+        if (isPolling) return
+        isPolling = true
+        val runnable = object : Runnable {
+            override fun run() {
+                if (!isPolling) return
+                scrapeSignal()
+                handler.postDelayed(this, 3000)
+            }
+        }
+        handler.post(runnable)
+    }
+
+    private fun scrapeSignal() {
+        val jsScrape = """
+            (function() {
+                var data = {};
+                var rows = document.querySelectorAll('tr');
+                for (var i = 0; i < rows.length; i++) {
+                    var cells = rows[i].querySelectorAll('td, th');
+                    if (cells.length >= 2) {
+                        data[cells[0].innerText.trim()] = cells[1].innerText.trim();
+                    }
+                }
+                return JSON.stringify(data);
+            })();
+        """.trimIndent()
+
+        webView.evaluateJavascript(jsScrape) { rawJson ->
+            try {
+                val clean = rawJson.removeSurrounding("\"").replace("\\\"", "\"")
+                val json = JSONObject(clean)
+                val dl = json.optString("Bandwidth Dl", "-")
+                val ul = json.optString("Bandwidth Ul", "-")
+                onSignalUpdated(
+                    SignalData(
+                        rssi = json.optString("RSSI", "-"),
+                        rsrp = json.optString("RSRP", "-"),
+                        rsrq = json.optString("RSRQ", "-"),
+                        sinr = json.optString("SINR", "-"),
+                        pci = json.optString("PCI", "-"),
+                        gci = json.optString("GCI", "-"),
+                        earfcn = json.optString("Connection Info", "-"),
+                        bandwidth = "$dl / $ul MHz",
+                        provider = json.optString("Service Provider", "-")
+                    )
+                )
+            } catch (e: Exception) {
+            }
+        }
+    }
+
+    fun applyBands(bands: List<String>) {
+        val bandsJson = JSONArray(bands).toString()
+        val js = """
+            (function() {
+                var hidden = document.querySelectorAll('[style*="display: none"], [style*="display:none"], .hidden, .ng-hide');
+                for (var i = 0; i < hidden.length; i++) {
+                    hidden[i].style.display = 'block';
+                    hidden[i].classList.remove('hidden', 'ng-hide');
+                }
+                var disabled = document.querySelectorAll('select[disabled], input[disabled]');
+                for (var j = 0; j < disabled.length; j++) {
+                    disabled[j].removeAttribute('disabled');
+                }
+                var targets = $bandsJson;
+                var labels = document.querySelectorAll('label, span, td');
+                for (var k = 0; k < labels.length; k++) {
+                    var txt = labels[k].innerText ? labels[k].innerText.trim() : '';
+                    if (targets.includes(txt)) {
+                        var cb = labels[k].querySelector('input[type="checkbox"]') || labels[k].previousElementSibling;
+                        if (cb && cb.type === 'checkbox' && !cb.checked) cb.click();
+                    }
+                }
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
+        onStatusMessage("تم فك القفل وتحديد: ${bands.joinToString(", ")}")
+    }
+
+    fun openPage(url: String) {
+        isPolling = false
+        webView.loadUrl(url)
+    }
+
+    fun fetchSms(ip: String) {
+        isPolling = false
+        webView.loadUrl("http://$ip/#/sms")
+        handler.postDelayed({
+            val js = """
+                (function() {
+                    var rows = document.querySelectorAll('tr');
+                    var msgs = [];
+                    for (var i = 1; i < rows.length; i++) {
+                        msgs.push(rows[i].innerText.replace(/\n/g, ' | '));
+                    }
+                    return msgs.length > 0 ? msgs.join('\n\n') : document.body.innerText.substring(0, 500);
+                })();
+            """.trimIndent()
+            webView.evaluateJavascript(js) { res ->
+                val clean = res.removeSurrounding("\"").replace("\\n", "\n")
+                onSmsUpdated(clean)
+                onStatusMessage("تم تحديث الرسائل")
+            }
+        }, 2500)
+    }
+
+    fun reboot(ip: String) {
+        isPolling = false
+        webView.loadUrl("http://$ip/#/mybox/maintenance")
+        handler.postDelayed({
+            val js = """
+                (function() {
+                    var btns = document.querySelectorAll('button');
+                    for (var i = 0; i < btns.length; i++) {
+                        if (btns[i].innerText.toLowerCase().includes('reboot')) {
+                            btns[i].click();
+                            break;
+                        }
+                    }
+                })();
+            """.trimIndent()
