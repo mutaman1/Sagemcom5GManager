@@ -15,26 +15,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Find and extract source ZIP
-        shell: bash
-        run: |
-          set -euo pipefail
-          ZIP_FILE="$(find . -maxdepth 1 -type f -iname 'Sagemcom5GManager-Android-Source*.zip' -print -quit)"
-          if [ -z "$ZIP_FILE" ]; then
-            echo "لم يتم العثور على ملف مصدر Sagemcom5GManager ZIP في جذر المستودع."
-            exit 1
-          fi
-          mkdir -p extracted-source
-          unzip -q "$ZIP_FILE" -d extracted-source
-          PROJECT_DIR="$(find extracted-source -type f -name settings.gradle -printf '%h\n' -quit)"
-          if [ -z "$PROJECT_DIR" ] || [ ! -d "$PROJECT_DIR/app" ]; then
-            echo "ملف ZIP لا يحتوي على مشروع Android صالح (settings.gradle و app/)."
-            exit 1
-          fi
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-json@v4
         with:
           distribution: temurin
           java-version: '17'
@@ -51,11 +33,11 @@ jobs:
         run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
 
       - name: Build debug APK
-        run: gradle --no-daemon -p "$PROJECT_DIR" assembleDebug
+        run: gradle --no-daemon -p "Sagemcom5GManager" assembleDebug
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: Sagemcom5GManager-debug-apk
-          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
+          path: Sagemcom5GManager/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
